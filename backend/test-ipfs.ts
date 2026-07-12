@@ -1,0 +1,1 @@
+import dotenv from 'dotenv'; dotenv.config(); import { BlockFrostIPFS } from '@blockfrost/blockfrost-js'; const ipfs = new BlockFrostIPFS({ projectId: process.env.BLOCKFROST_PROJECT_ID as string }); ipfs.add(__filename).then(console.log).catch(console.error);  
