@@ -15,5 +15,16 @@ export default defineConfig({
     // @ts-ignore
     topLevelAwait(),
     nodePolyfills()
-  ]
+  ],
+  build: {
+    target: 'esnext',
+  },
+  esbuild: {
+    target: 'esnext',
+  },
+  optimizeDeps: {
+    esbuildOptions: {
+      target: 'esnext',
+    },
+  },
 })
