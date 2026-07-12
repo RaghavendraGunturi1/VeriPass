@@ -1,0 +1,139 @@
+# VeriPass — Technical Documentation
+
+## 1. Overview
+
+VeriPass is a dApp that mints verifiable capability records — jobs, academic achievements, certifications — as native Cardano tokens directly into a person's wallet. It implements a two-tier trust model (Verified / Attested) and a verification-request workflow that allows self-attested records to be upgraded to verified status by the claimed issuer.
+
+No smart contract (Plutus/Aiken) is used anywhere in this system. All on-chain logic is implemented through **native asset minting** and **CIP-25 metadata**, which is sufficient for this use case and dramatically reduces complexity, audit surface, and transaction cost compared to a Plutus validator.
+
+## 2. System Architecture
+
+See `ARCHITECTURE.mmd` / `ARCHITECTURE.md` for the full diagram. In summary:
+
+```
+User Wallet (Lace, CIP-30)
+        │
+        ▼
+Frontend (React + Mesh SDK)
+        │  REST calls
+        ▼
+Backend (Express API)
+        │
+        ├── Platform Wallet (Mesh signing) ──► Blockfrost ──► Cardano Preprod
+        │
+        └── Request Store (JSON-backed) — verification request lifecycle
+```
+
+Two record-creation paths converge on the same minting service:
+- **Issuer-initiated** (MintFlow) — a record created by a (simulated) employer/institution, tier = `verified`
+- **Self-initiated** (AttestFlow) — a record created by the individual, tier = `attested`
+
+A third path — the **verification request/approval flow** — allows an `attested` record to be promoted to `verified` via a new mint that references the original.
+
+## 3. Data Model
+
+### CIP-25 Metadata Schema (label `721`)
+
+Every minted token carries metadata of the following shape:
+
+```json
+{
+  "<policyId>": {
+    "<assetName>": {
+      "name": "string",
+      "description": "string",
+      "recordType": "job" | "academic" | "certification",
+      "title": "string",
+      "issuer": "string",
+      "tier": "verified" | "attested",
+      "timestamp": "unix ms string",
+      "recipientAddress": "string (chunked if >64 bytes)",
+      "evidenceNote": "string, optional — present on attested records",
+      "upgradedFromAssetId": "string, optional — present only on records created via the verification-upgrade flow",
+      "verificationNote": "string, optional — e.g. 'Originally self-attested, confirmed by {issuer} on {date}'"
+    }
+  }
+}
+```
+
+Fields exceeding Cardano's 64-byte metadata string limit are automatically chunked into arrays at mint time and rejoined into single strings when read back via the API, so the frontend always receives clean, un-chunked values.
+
+### Verification Request Store
+
+Backed by a JSON file (`backend/data/requests.json`) for hackathon simplicity — production would use a proper database.
+
+```json
+{
+  "id": "string (uuid)",
+  "recordAssetId": "string — asset ID of the original attested token",
+  "recordTitle": "string",
+  "recipientAddress": "string",
+  "claimedIssuer": "string",
+  "evidenceNote": "string",
+  "status": "pending" | "approved" | "rejected",
+  "createdAt": "ISO timestamp"
+}
+```
+
+## 4. API Reference
+
+### Records
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/api/records/mint` | Mints a new capability record token to `recipientAddress` |
+| `GET` | `/api/records/:address` | Returns all VeriPass records held by an address, decoded and de-chunked |
+
+**`POST /api/records/mint`** body:
+```json
+{
+  "recipientAddress": "addr_test1...",
+  "recordType": "job",
+  "title": "Delivery Completed - Zomato",
+  "issuer": "Zomato",
+  "tier": "verified",
+  "evidenceNote": "optional, used for attested records"
+}
+```
+
+### Verification Requests
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/api/requests` | Create a new verification request for an attested record |
+| `GET` | `/api/requests/:issuer` | List pending requests for a given (mock) issuer |
+| `POST` | `/api/requests/:id/approve` | Approve a request — mints a new verified token referencing the original |
+| `POST` | `/api/requests/:id/reject` | Reject a request — no token minted, status updated only |
+
+### Health
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/health/blockfrost` | Confirms live Blockfrost connectivity, returns current Preprod network tip |
+
+## 5. Minting Mechanism (Detail)
+
+1. Backend loads the platform wallet from `PLATFORM_WALLET_MNEMONIC` via Mesh SDK's `MeshWallet`, connected to a `BlockfrostProvider` on Preprod.
+2. A `ForgeScript` (native script) is derived from the platform wallet's key, acting as the minting policy — no on-chain validator logic, purely a signature-gated native script.
+3. A unique asset name is derived per record (prefix `VP_` + short hash of title/issuer/timestamp/recipient), respecting the 32-byte asset name limit.
+4. The transaction is built with the mint operation and CIP-25 metadata attached under label `721`, signed by the platform wallet, and submitted through Blockfrost.
+5. On confirmation, the resulting token appears directly in the recipient's wallet — no claim step required by the recipient.
+
+## 6. Verification-Upgrade Flow (Detail)
+
+1. Worker calls `POST /api/requests` referencing an existing attested token's asset ID.
+2. Request is validated against the fixed list of known (mock) issuer identities and stored as `pending`.
+3. Issuer (via the Issuer Panel, selecting their identity from a dropdown for demo purposes) reviews pending requests.
+4. On approval, the backend calls the existing `mintRecord` service with `tier: "verified"`, the same title/issuer, and two additional metadata fields: `upgradedFromAssetId` (the original token's asset ID) and `verificationNote`.
+5. The frontend cross-references `upgradedFromAssetId` on all verified tokens against the asset IDs of attested tokens in the same wallet, and visually links the two — the original amber card is marked as upgraded rather than shown as a standalone unverified claim.
+
+## 7. Known Limitations (Disclosed)
+
+- **Single platform signing key simulates multiple issuers.** Production requires a multi-signer native script policy (`ScriptAny`/`ScriptAll`) where each registered issuer holds their own key, and a registry of approved issuer public key hashes gates who can mint `verified`-tier tokens.
+- **No on-chain issuer registry yet.** Issuer identity is currently a fixed list in application code, not an on-chain or database-backed, KYC-verified registry.
+- **Verification request store is file-backed**, not a production database — sufficient for demo purposes, not for scale or concurrent-write safety.
+- **No mainnet deployment** — the entire system runs on Cardano Preprod testnet for this submission.
+
+## 8. Real-World Impact
+
+India's gig workforce: 7.7 million workers (2020–21) → projected 23.5 million by 2029–30 (NITI Aayog, *India's Booming Gig and Platform Economy*, 2022). VeriPass targets the structural trust gap this growth creates: reputational data trapped in platform silos, high re-verification costs for employers, and freshers with no way to signal verified capability before their first job.
